@@ -1,0 +1,385 @@
+'use strict';
+
+const CLIP_LINES = 20, CLIP_CHARS = 3000;
+const BOOKKEEPING = new Set(['attachment', 'data-flow-records', 'api-request', 'api-request-blob', 'api-request-shape',
+  'api-request-route', 'mode', 'permission-mode', 'session-owner', 'last-prompt', 'atis-latch', 'ai-title', 'custom-title',
+  'file-history-snapshot', 'file-history-delta', 'tools-used', 'call-started', 'cost-state', 'queue-operation', 'derived-from']);
+
+const $ = id => document.getElementById(id);
+let sessions = [];
+let trace = null;
+let state = {path: '', view: 'conversation', line: 0};
+let query = '', type = '';
+
+function h(tag, props, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.flat().filter(k => k != null && k !== ''));
+  return e;
+}
+
+const pretty = v => typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? '';
+const time = t => t ? new Date(t).toLocaleString() : '';
+const num = n => (n || 0).toLocaleString();
+const size = n => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+const has = text => !!query && text.toLowerCase().includes(query);
+const link = (path, view = 'conversation', line = 0) => '#' + new URLSearchParams({path, view, ...(line && {line})});
+
+function span(ms) {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+function marked(text) {
+  if (!has(text)) return [text];
+  const low = text.toLowerCase();
+  if (low.length !== text.length) return [text];
+  const out = [];
+  let at = 0;
+  for (let i; (i = low.indexOf(query, at)) >= 0; at = i + query.length) {
+    out.push(text.slice(at, i), h('mark', {}, text.slice(i, i + query.length)));
+  }
+  out.push(text.slice(at));
+  return out;
+}
+
+function textBlock(value, cls = 'box') {
+  const text = pretty(value);
+  const lines = text.split('\n');
+  const pre = h('pre', {});
+  const box = h('div', {className: cls}, pre);
+  if (lines.length <= CLIP_LINES * 1.5 && text.length <= CLIP_CHARS * 1.5) {
+    pre.append(...marked(text));
+    return box;
+  }
+  const short = lines.slice(0, CLIP_LINES).join('\n').slice(0, CLIP_CHARS);
+  let open = has(text) && !has(short);
+  const more = h('button', {className: 'more'});
+  const draw = () => {
+    pre.replaceChildren(...marked(open ? text : short + '…'));
+    more.textContent = open ? 'Show less' : `Show all (${num(lines.length)} lines, ${num(text.length)} characters)`;
+  };
+  more.onclick = () => { open = !open; draw(); };
+  draw();
+  box.append(more);
+  return box;
+}
+
+function parse(text) {
+  const records = [];
+  text.split('\n').forEach((raw, i) => {
+    if (!raw.trim()) return;
+    let obj = null;
+    try { obj = JSON.parse(raw); } catch {}
+    if (obj === null || typeof obj !== 'object') obj = {type: 'unparsed line', raw};
+    records.push({line: i + 1, raw, obj});
+  });
+  return records;
+}
+
+const kind = o => o.subtype ? `${o.type}/${o.subtype}`
+  : o.type === 'attachment' && o.attachment?.type ? `attachment/${o.attachment.type}` : String(o.type);
+
+function strings(v, out = []) {
+  if (typeof v === 'string') out.push(v);
+  else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) if (k !== 'signature') strings(x, out);
+  return out;
+}
+
+const blocksOf = c => typeof c === 'string' ? [{type: 'text', text: c}] : Array.isArray(c) ? c : c == null ? [] : [c];
+
+function conversation(records) {
+  const calls = new Map(), items = [];
+  let hidden = 0;
+  for (const rec of records) {
+    const o = rec.obj;
+    if (o.type === 'assistant' || o.type === 'user') {
+      const blocks = blocksOf(o.message?.content);
+      if (!blocks.length) items.push({kind: 'event', recs: [rec], value: o.message});
+      for (const b of blocks) {
+        const call = b.type === 'tool_result' && calls.get(b.tool_use_id);
+        if (call && !call.result) {
+          call.result = b;
+          call.recs.push(rec);
+          continue;
+        }
+        const item = {kind: o.type, recs: [rec], value: b};
+        if (b.type === 'tool_use') calls.set(b.id, item);
+        items.push(item);
+      }
+    } else if (o.type === 'attachment' && o.attachment?.type === 'queued_command') {
+      for (const b of blocksOf(o.attachment.prompt)) items.push({kind: 'user', note: 'queued', recs: [rec], value: b});
+    } else if (BOOKKEEPING.has(o.type)) {
+      hidden++;
+    } else {
+      items.push({kind: 'event', recs: [rec], value: o});
+    }
+  }
+  for (const i of items) i.search = strings([i.value, i.result]).join('\n').toLowerCase();
+  return {items, hidden};
+}
+
+function summarize(records) {
+  const usage = new Map(), models = new Set();
+  let active = 0, start = '', end = '';
+  for (const {obj: o} of records) {
+    if (typeof o.timestamp === 'string') {
+      if (!start || o.timestamp < start) start = o.timestamp;
+      if (o.timestamp > end) end = o.timestamp;
+    }
+    if (o.subtype === 'turn_duration') active += o.durationMs || 0;
+    if (o.type !== 'assistant' || !o.message) continue;
+    if (o.message.model && o.message.model !== '<synthetic>') models.add(o.message.model);
+    if (o.message.usage) usage.set(o.message.id ?? o.uuid, o.message.usage);
+  }
+  const sum = k => [...usage.values()].reduce((n, u) => n + (u[k] || 0), 0);
+  return {start, end, active, models: [...models], input: sum('input_tokens'), write: sum('cache_creation_input_tokens'),
+    read: sum('cache_read_input_tokens'), output: sum('output_tokens')};
+}
+
+const label = (text, bad) => h('div', {className: bad ? 'label bad' : 'label'}, ...marked(text));
+
+function image(b) {
+  const s = b.source;
+  if (s?.type === 'base64' && /^image\/(png|jpeg|gif|webp)$/.test(s.media_type)) {
+    return h('img', {src: `data:${s.media_type};base64,${s.data}`, alt: 'Image from trace'});
+  }
+  return textBlock(b);
+}
+
+function toolInput(b) {
+  const input = b.input && typeof b.input === 'object' ? b.input : {input: b.input};
+  const out = [], rest = {...input};
+  const take = k => { const v = rest[k]; delete rest[k]; return v; };
+  const is = (...keys) => keys.every(k => typeof input[k] === 'string');
+  if (b.name === 'Bash' && is('command')) {
+    if (is('description')) out.push(label(take('description')));
+    out.push(textBlock('$ ' + take('command')));
+  } else if (b.name === 'Edit' && is('file_path', 'old_string', 'new_string')) {
+    out.push(label(take('file_path')), textBlock(take('old_string'), 'box del'), textBlock(take('new_string'), 'box add'));
+  } else if (b.name === 'Write' && is('file_path', 'content')) {
+    out.push(label(take('file_path')), textBlock(take('content'), 'box add'));
+  }
+  if (Object.keys(rest).length) out.push(textBlock(rest));
+  return out;
+}
+
+function relatedLinks(rec, text) {
+  const agent = rec.obj.toolUseResult?.agentId;
+  return trace.files.filter(f => {
+    const name = f.path.split('/').pop();
+    return text.includes(name) || (agent && name === `agent-${agent}.jsonl`);
+  }).map(f => h('div', {className: 'label'}, h('a', {href: link(f.path)}, 'Open ' + f.path.split('/').slice(2).join('/'))));
+}
+
+function toolResult(b, rec) {
+  const blocks = blocksOf(b.content);
+  const out = [label(b.is_error ? 'Error result' : blocks.length ? 'Result' : 'Empty result', b.is_error)];
+  for (const c of blocks) out.push(c.type === 'text' ? textBlock(c.text) : c.type === 'image' ? image(c) : textBlock(c));
+  return out.concat(relatedLinks(rec, strings(b.content).join('\n')));
+}
+
+function describe(item) {
+  const b = item.value, o = item.recs[0].obj;
+  if (item.kind === 'event') return [kind(o), [textBlock(eventText(o))]];
+  const who = item.kind === 'user' ? (o.isCompactSummary ? 'Compaction summary' : o.isMeta ? 'User (meta)' : 'User') : 'Assistant';
+  switch (b.type) {
+    case 'text': return [who, [textBlock(b.text, 'body')]];
+    case 'image': return [who, [image(b)]];
+    case 'thinking': return b.thinking ? ['Thinking', [textBlock(b.thinking)]] : ['Thinking (text not recorded)', []];
+    case 'tool_use': return [b.name, [...toolInput(b),
+      ...(item.result ? toolResult(item.result, item.recs[1]) : [label('No result recorded')])]];
+    case 'tool_result': return ['Unpaired tool result', toolResult(b, item.recs[0])];
+    default: return [`${who}: ${b.type}`, [textBlock(b)]];
+  }
+}
+
+function eventText(o) {
+  if (o.subtype === 'turn_duration' && o.durationMs != null) return `Turn took ${span(o.durationMs)}`;
+  if (typeof o.content === 'string') return o.content;
+  return o;
+}
+
+function itemView(item) {
+  const rec = item.recs[0], o = rec.obj;
+  const [name, body] = describe(item);
+  let raw = null;
+  const el = h('section', {className: 'item ' + item.kind + (item.result?.is_error || o.isApiErrorMessage ? ' error' : '')});
+  const toggle = h('button', {ariaExpanded: 'false', onclick() {
+    if (raw) { raw.remove(); raw = null; }
+    else el.append(raw = h('div', {}, item.recs.flatMap(r => [label('Line ' + r.line), textBlock(r.obj)])));
+    toggle.ariaExpanded = String(!!raw);
+  }}, 'raw');
+  el.append(h('div', {className: 'head'}, h('b', {}, ...marked(name)), item.note, o.isSidechain ? 'sidechain' : '',
+    o.isApiErrorMessage ? 'API error' : '', h('span', {}, time(o.timestamp)), h('span', {className: 'space'}),
+    h('a', {href: link(state.path, 'records', rec.line), title: 'Show in all records'}, '#' + rec.line), toggle), ...body);
+  if (item.kind !== 'event') for (const p of el.querySelectorAll('.body pre')) p.className = 'text';
+  return el;
+}
+
+function snippet(rec) {
+  if (query) {
+    const i = rec.raw.toLowerCase().indexOf(rawQuery());
+    if (i >= 0) return (i > 30 ? '…' : '') + rec.raw.slice(Math.max(0, i - 30), i + 200);
+  }
+  const {type, subtype, uuid, parentUuid, sessionId, timestamp, isSidechain, ...rest} = rec.obj;
+  const c = rec.obj.message?.content;
+  return (typeof c === 'string' ? c : JSON.stringify(c ?? rec.obj.attachment ?? rest)).slice(0, 200);
+}
+
+const rawQuery = () => JSON.stringify(query).slice(1, -1);
+
+function recordView(rec) {
+  const d = h('details', {className: 'rec', id: 'L' + rec.line},
+    h('summary', {}, h('span', {className: 'dim'}, String(rec.line)), h('span', {className: 'dim'}, time(rec.obj.timestamp)),
+      h('span', {}, kind(rec.obj)), h('span', {className: 'dim'}, ...marked(snippet(rec))),
+      h('span', {className: 'dim'}, size(rec.raw.length))));
+  d.ontoggle = () => { if (d.open && d.children.length === 1) d.append(textBlock(rec.obj)); };
+  return d;
+}
+
+function renderBody() {
+  const body = $('body');
+  if (!body) return;
+  if (state.view === 'records') {
+    const q = rawQuery();
+    const rows = trace.records.filter(r => (!type || kind(r.obj) === type) && (!query || r.raw.toLowerCase().includes(q)));
+    $('count').textContent = `${num(rows.length)} of ${num(trace.records.length)} records`;
+    body.replaceChildren(...rows.map(recordView));
+  } else {
+    const {items, hidden} = trace.conversation;
+    const shown = query ? items.filter(i => i.search.includes(query)) : items;
+    $('count').textContent = `${num(shown.length)} of ${num(items.length)} items`;
+    body.replaceChildren(...shown.map(itemView));
+    if (hidden) body.append(h('p', {className: 'empty'}, `${num(hidden)} bookkeeping records are not shown here. `,
+      h('a', {href: link(state.path, 'records')}, 'Show all records')));
+  }
+  if (!body.children.length) body.append(h('p', {className: 'empty'}, query || type ? 'No matches.' : 'This file is empty.'));
+}
+
+function renderTrace() {
+  const main = $('main'), ses = trace.session, s = trace.summary;
+  const parent = ses && ses.path !== state.path;
+  const title = parent ? state.path.split('/').slice(2).join('/') : ses?.title || ses?.firstPrompt || state.path;
+  document.title = title + ' · atview';
+  const head = h('header', {}, h('h1', {}, title));
+  if (parent) head.append(h('a', {href: link(ses.path)}, 'Back to session'));
+  if (trace.text != null) {
+    main.replaceChildren(head, h('pre', {}, trace.text));
+    return;
+  }
+  const fact = (k, v) => v ? h('span', {}, `${k}: ${v}`) : null;
+  head.append(h('div', {className: 'facts'}, fact('Model', s.models.join(', ')), fact('Started', time(s.start)), fact('Ended', time(s.end)),
+    fact('Active', s.active && span(s.active)), fact('Input', num(s.input)), fact('Cache write', num(s.write)),
+    fact('Cache read', num(s.read)), fact('Output', num(s.output) + ' tokens')));
+  const others = trace.files.filter(f => f.path !== state.path);
+  if (others.length) head.append(h('details', {className: 'files'}, h('summary', {}, `Related files (${others.length})`),
+    others.map(f => h('div', {}, h('a', {href: link(f.path)}, f.path.split('/').slice(2).join('/')), ' ' + size(f.size)))));
+
+  const tab = (view, name) => h('button', {className: state.view === view ? 'on' : '', ariaPressed: String(state.view === view),
+    onclick() { location.hash = link(state.path, view); }}, name);
+  const search = h('input', {type: 'search', id: 'search', placeholder: 'Search this trace', ariaLabel: 'Search this trace', value: query});
+  let timer;
+  search.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { query = search.value.trim().toLowerCase(); renderBody(); }, 200);
+  };
+  const controls = h('div', {className: 'controls'}, tab('conversation', 'Conversation'), tab('records', 'All records'), search);
+  if (state.view === 'records') {
+    const counts = new Map();
+    for (const r of trace.records) counts.set(kind(r.obj), (counts.get(kind(r.obj)) || 0) + 1);
+    const pick = h('select', {ariaLabel: 'Record type'}, h('option', {value: ''}, 'All types'),
+      [...counts].sort((a, b) => b[1] - a[1]).map(([k, n]) => h('option', {value: k}, `${k} (${n})`)));
+    pick.value = type;
+    pick.onchange = () => { type = pick.value; renderBody(); };
+    controls.append(pick);
+  }
+  controls.append(h('span', {id: 'count', className: 'dim'}));
+  head.append(controls);
+  main.replaceChildren(head, h('div', {id: 'body'}));
+  renderBody();
+  main.scrollTop = 0;
+  const target = state.line && $('L' + state.line);
+  if (target) {
+    target.open = true;
+    target.scrollIntoView({block: 'center'});
+  }
+}
+
+function renderSessions() {
+  const q = $('filter').value.trim().toLowerCase();
+  const groups = new Map();
+  for (const s of sessions) {
+    if (q && ![s.title, s.firstPrompt, s.cwd, s.project, s.id].join('\n').toLowerCase().includes(q)) continue;
+    if (!groups.has(s.project)) groups.set(s.project, []);
+    groups.get(s.project).push(s);
+  }
+  const current = trace?.session;
+  $('sessions').replaceChildren(...[...groups].flatMap(([project, list]) => [
+    h('h2', {}, list.find(s => s.cwd)?.cwd || project),
+    ...list.map(s => h('a', {href: link(s.path), className: s === current ? 'on' : '', title: s.firstPrompt || s.id},
+      h('span', {}, s.title || s.firstPrompt || s.id), h('small', {}, `${time(s.end)} · ${size(s.size)}`))),
+  ]));
+  if (!groups.size) $('sessions').append(h('p', {className: 'empty bar'}, sessions.length ? 'No matching sessions.' : 'No sessions found.'));
+}
+
+async function get(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`${r.status} ${(await r.text()).trim()}`);
+  return r;
+}
+
+let loading = 0;
+async function route(force) {
+  const p = new URLSearchParams(location.hash.slice(1));
+  const next = {path: p.get('path') || '', view: p.get('view') === 'records' ? 'records' : 'conversation', line: +p.get('line') || 0};
+  const id = ++loading;
+  if (!next.path) {
+    state = next;
+    trace = null;
+    renderSessions();
+    $('main').replaceChildren(h('p', {className: 'empty'}, 'Select a session.'));
+    return;
+  }
+  if (next.path !== state.path || next.line) query = type = '';
+  if (force || !trace || next.path !== state.path) {
+    let text;
+    try {
+      text = await (await get('api/file?path=' + encodeURIComponent(next.path))).text();
+    } catch (e) {
+      if (id !== loading) return;
+      state = next;
+      trace = null;
+      renderSessions();
+      $('main').replaceChildren(h('p', {className: 'empty'}, `Could not load ${next.path}: ${e.message}`));
+      return;
+    }
+    if (id !== loading) return;
+    const session = sessions.find(s => s.path === next.path || s.files.some(f => f.path === next.path));
+    trace = {session, files: session?.files || []};
+    if (next.path.endsWith('.jsonl')) {
+      trace.records = parse(text);
+      trace.conversation = conversation(trace.records);
+      trace.summary = summarize(trace.records);
+    } else trace.text = text;
+  }
+  state = next;
+  renderSessions();
+  renderTrace();
+}
+
+async function load() {
+  try {
+    sessions = await (await get('api/sessions')).json();
+  } catch (e) {
+    $('main').replaceChildren(h('p', {className: 'empty'}, 'Could not load sessions: ' + e.message));
+    return;
+  }
+  await route(true);
+}
+
+$('filter').oninput = renderSessions;
+$('reload').onclick = load;
+window.onhashchange = () => route(false);
+load();

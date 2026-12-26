@@ -4,7 +4,8 @@ const CLIP_LINES = 20, CLIP_CHARS = 3000;
 const TOOL = 'Tool: ';
 const BOOKKEEPING = new Set(['attachment', 'data-flow-records', 'api-request', 'api-request-blob', 'api-request-shape',
   'api-request-route', 'mode', 'permission-mode', 'session-owner', 'last-prompt', 'atis-latch', 'ai-title', 'custom-title',
-  'file-history-snapshot', 'file-history-delta', 'tools-used', 'call-started', 'cost-state', 'queue-operation', 'derived-from']);
+  'file-history-snapshot', 'file-history-delta', 'tools-used', 'call-started', 'cost-state', 'queue-operation', 'derived-from',
+  'system/turn_duration', 'system/away_summary']);
 
 const noTypes = () => ({conversation: new Set(), records: new Set()});
 const $ = id => document.getElementById(id);
@@ -139,7 +140,8 @@ function conversation(records) {
       }
     } else if (o.type === 'attachment' && o.attachment?.type === 'queued_command') {
       for (const b of blocksOf(o.attachment.prompt)) items.push({kind: 'user', note: 'queued', recs: [rec], value: b});
-    } else if (BOOKKEEPING.has(o.type)) {
+    } else if (BOOKKEEPING.has(o.type) || BOOKKEEPING.has(kind(o))) {
+      if (o.subtype === 'turn_duration' && items.length) items.at(-1).took = o.durationMs;
       hidden++;
     } else {
       items.push({kind: 'event', recs: [rec], value: o});
@@ -228,11 +230,9 @@ function groupSteps(items) {
     if (reply) reply.isReply = true;
     const steps = turn.filter(i => i !== reply && !i.recs[0].obj.isApiErrorMessage);
     const real = steps.filter(i => i.kind !== 'event');
-    if (!steps.length) out.push(...turn);
-    else {
-      const took = steps.find(i => i.recs[0].obj.subtype === 'turn_duration')?.recs[0].obj.durationMs;
-      const group = {steps, real, rest: turn.filter(i => !steps.includes(i)), took: split || !turnEnds ? 0 : took, unfinished: turnEnds && last >= 0 && !reply, open: expandAll};
-      out.push(group);
+    if (turn.length) {
+      const took = split || !turnEnds ? 0 : turn.find(i => i.took)?.took;
+      out.push({steps, real, rest: turn.filter(i => !steps.includes(i)), took, unfinished: turnEnds && last >= 0 && !reply, open: expandAll});
     }
     turn = [];
     split = !turnEnds;
@@ -247,7 +247,9 @@ function groupSteps(items) {
   return out;
 }
 
-function stepsView(group) {
+function turnView(group) {
+  const rest = group.rest.map(itemView);
+  if (!group.steps.length) return h('div', {className: 'turn'}, rest);
   const counts = new Map();
   const counted = group.real.length ? group.real : group.steps;
   const total = `${num(counted.length)} ${group.real.length ? 'step' : 'event'}${counted.length === 1 ? '' : 's'}`;
@@ -263,7 +265,7 @@ function stepsView(group) {
   const draw = () => { if (d.open && d.children.length === 1) d.append(h('div', {}, group.steps.map(itemView))); };
   d.ontoggle = () => { group.open = d.open; draw(); };
   draw();
-  return h('div', {className: 'turn'}, d, group.rest.map(itemView));
+  return h('div', {className: 'turn'}, d, rest);
 }
 
 function describe(item) {
@@ -292,7 +294,6 @@ function itemType(item) {
 }
 
 function eventText(o) {
-  if (o.subtype === 'turn_duration' && o.durationMs != null) return `Turn took ${span(o.durationMs)}`;
   if (typeof o.content === 'string') return o.content;
   return o;
 }
@@ -353,7 +354,7 @@ function renderBody() {
     $('count').textContent = `${num(shown.length)} of ${num(items.length)} items`;
     const flat = !!query || picked.size > 0;
     $('expand').disabled = flat;
-    body.replaceChildren(...(flat ? shown.map(itemView) : trace.groups.map(g => g.steps ? stepsView(g) : itemView(g))));
+    body.replaceChildren(...(flat ? shown.map(itemView) : trace.groups.map(g => g.steps ? turnView(g) : itemView(g))));
     if (hidden) body.append(h('p', {className: 'empty'}, `${num(hidden)} bookkeeping records are not shown here. `,
       h('a', {href: link(state.path, 'records')}, 'Show all records')));
   }

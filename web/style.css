@@ -61,7 +61,7 @@ button:disabled { opacity: .5; cursor: default; }
 .item .fold:enabled::before { content: '▶'; display: inline-block; width: 1.4em; font-size: .85em; }
 .item .fold[aria-expanded=true]::before { content: '▼'; }
 .folded pre { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
-.steps:not([open]) ~ .reply .folded pre { -webkit-line-clamp: 1; }
+.steps:not([open]) ~ .reply .folded pre, .turn:not(:has(> .steps)) > .reply .folded pre { -webkit-line-clamp: 1; }
 .folded .more { display: none; }
 .text { font: inherit; }
 .box { margin-top: 6px; padding: 6px 10px; background: var(--box); border-radius: 4px; }

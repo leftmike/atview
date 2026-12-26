@@ -48,7 +48,8 @@ button:disabled { opacity: .5; cursor: default; }
 .files { max-height: 30vh; overflow: auto; font-size: 13px; }
 .empty { color: var(--dim); padding: 20px 0; }
 
-.item { margin: 0 0 10px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; content-visibility: auto; contain-intrinsic-size: auto 90px; }
+.item { margin: 0 0 10px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; }
+.flat > .item, .steps .item { content-visibility: auto; contain-intrinsic-size: auto 90px; }
 .item.user { background: var(--user); }
 .item.error { border-color: var(--err); }
 .item.event { padding-block: 4px; }
@@ -89,6 +90,26 @@ button:disabled { opacity: .5; cursor: default; }
 .rec summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rec summary span:last-child { text-align: right; }
 .rec .box { margin-bottom: 8px; }
+
+.totals { display: flex; flex-wrap: wrap; gap: 8px 32px; margin: 0 0 20px; }
+.totals dt { font-size: 12px; color: var(--dim); }
+.totals dd { margin: 0; font-size: 18px; }
+.summary { margin-bottom: 24px; }
+.summary h2 { margin: 0 0 4px; font-size: 15px; }
+.summary > div { overflow-x: auto; }
+.summary .bad { color: var(--err); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { padding: 4px 0 4px 20px; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+th { font-weight: normal; color: var(--dim); }
+th:last-child, td:last-child { padding-right: 8px; }
+th:first-child, td:first-child { width: 100%; min-width: 220px; max-width: 0; padding-left: 8px; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+td a { color: inherit; text-decoration: none; }
+td a::after { content: ''; position: absolute; inset: 0; }
+td a:focus-visible { outline: none; }
+td a:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; }
+tr:has(a) { position: relative; }
+tr:has(a):hover { background: var(--user); }
+tr:has(a):hover a { color: var(--accent); }
 
 @media (max-width: 800px) {
   body { grid-template-columns: 1fr; grid-template-rows: 35vh minmax(0, 1fr); }

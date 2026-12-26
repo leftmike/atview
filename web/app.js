@@ -29,7 +29,7 @@ const link = (path, view = 'conversation', line = 0) => '#' + new URLSearchParam
 
 function span(ms) {
   const s = Math.round(ms / 1000);
-  if (s < 60) return s + 's';
+  if (s < 60) return s || !ms ? s + 's' : '<1s';
   const m = Math.floor(s / 60);
   return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
 }
@@ -151,21 +151,111 @@ function conversation(records) {
   return {items, hidden};
 }
 
+const uncached = u => (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+
+function turnRows(groups) {
+  const turns = [];
+  for (const g of groups) {
+    let t = turns.at(-1);
+    if (!g.steps) {
+      const text = g.value.type === 'text' ? g.value.text : '';
+      const same = t && (g.note || t.rec === g.recs[0] || text.startsWith('[Request interrupted'));
+      if (!same) turns.push(t = {rec: g.recs[0], prompt: '', steps: 0, items: []});
+      t.prompt ||= text.trim();
+      t.items.push(g);
+    } else {
+      if (!t) turns.push(t = {rec: (g.steps[0] || g.rest[0]).recs[0], prompt: '(no prompt)', steps: 0, items: []});
+      t.steps += g.real.length;
+      t.items.push(...g.steps, ...g.rest);
+    }
+  }
+  for (const t of turns) {
+    const usage = new Map();
+    for (const {recs: [{obj: o}]} of t.items) if (o.type === 'assistant' && o.message?.usage) usage.set(o.message.id ?? o.uuid, o.message.usage);
+    t.input = [...usage.values()].reduce((n, u) => n + uncached(u), 0);
+    t.output = [...usage.values()].reduce((n, u) => n + (u.output_tokens || 0), 0);
+    t.took = t.items.reduce((n, i) => n + (i.took || 0), 0);
+    t.errors = t.items.filter(i => i.result?.is_error || i.recs[0].obj.isApiErrorMessage).length;
+    t.replied = usage.size > 0;
+  }
+  return turns.filter(t => t.replied || t.errors || !t.prompt.startsWith('<'));
+}
+
+function toolRows(items) {
+  const tools = new Map(), files = new Map();
+  for (const i of items) {
+    if (i.value?.type !== 'tool_use') continue;
+    const name = i.value.name;
+    if (!tools.has(name)) tools.set(name, {name, calls: 0, ms: 0, errors: 0});
+    const t = tools.get(name);
+    t.calls++;
+    if (!i.result) continue;
+    const [call, done] = i.recs.map(r => r.obj);
+    t.ms += Math.max(0, new Date(done.timestamp) - new Date(call.timestamp)) || 0;
+    if (i.result.is_error) { t.errors++; continue; }
+    const res = done.toolUseResult;
+    if (!res?.filePath || !Array.isArray(res.structuredPatch)) continue;
+    if (!files.has(res.filePath)) files.set(res.filePath, {path: res.filePath, edits: new Map(), added: 0, removed: 0});
+    const f = files.get(res.filePath);
+    f.edits.set(name, (f.edits.get(name) || 0) + 1);
+    if (res.type === 'create') f.added += String(res.content ?? '').replace(/\n$/, '').split('\n').length;
+    for (const line of res.structuredPatch.flatMap(p => p.lines || [])) {
+      if (line[0] === '+') f.added++;
+      if (line[0] === '-') f.removed++;
+    }
+  }
+  return {tools: [...tools.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path))};
+}
+
+function table(title, heads, rows) {
+  return rows.length ? h('section', {className: 'summary'}, h('h2', {}, title), h('div', {}, h('table', {},
+    h('thead', {}, h('tr', {}, heads.map(t => h('th', {scope: 'col'}, t)))),
+    h('tbody', {}, rows.map(cells => h('tr', {}, cells.map(c => h('td', {}, c)))))))) : '';
+}
+
+function costText({cost, stale}) {
+  if (typeof cost?.totalCostUSD !== 'number') return 'not recorded yet';
+  const usd = cost.totalCostUSD;
+  return (cost.hasUnknownModelCost ? 'at least ' : '') + (usd > 0 && usd < 0.01 ? '<$0.01' : '$' + usd.toFixed(2)) + (stale ? ' (before latest activity)' : '');
+}
+
+function summaryView() {
+  const s = trace.summary, turns = turnRows(trace.groups), {tools, files} = toolRows(trace.conversation.items);
+  const errors = n => n ? h('span', {className: 'bad'}, num(n)) : '';
+  const total = (k, v) => h('div', {}, h('dt', {}, k), h('dd', {}, v));
+  return [
+    h('dl', {className: 'totals'}, total('Cost', costText(s)), total('Turns', num(turns.length)),
+      total('Active', s.active ? span(s.active) : 'not recorded'), total('Peak context', num(s.peak) + ' tokens'),
+      total('Errors', num(turns.reduce((n, t) => n + t.errors, 0)))),
+    table('Turns', ['Prompt', 'Steps', 'Time', 'Uncached input', 'Output', 'Errors'], turns.map(t => [
+      h('a', {href: link(state.path, 'conversation', t.rec.line), title: t.prompt.slice(0, 500)}, t.prompt.slice(0, 200) || '(image)'),
+      num(t.steps), t.took ? span(t.took) : '', num(t.input), num(t.output), errors(t.errors)])),
+    table('Tools', ['Tool', 'Calls', 'Time (approx.)', 'Errors'], tools.map(t => [t.name, num(t.calls), span(t.ms), errors(t.errors)])),
+    table('Files changed with Edit/Write', ['File', 'Edits', 'Added', 'Removed'], files.map(f => [f.path,
+      [...f.edits].map(([n, c]) => `${n} ${c}`).join(' · '), '+' + num(f.added), '−' + num(f.removed)])),
+    tools.length ? h('p', {className: 'dim'}, 'Tool time runs from call to result, including any wait for approval. Files changed through other tools, such as Bash, are not listed.') : '',
+  ].filter(Boolean);
+}
+
 function summarize(records) {
   const usage = new Map(), models = new Set();
-  let active = 0, start = '', end = '';
+  let active = 0, start = '', end = '', cost = null, stale = false;
   for (const {obj: o} of records) {
     if (typeof o.timestamp === 'string') {
       if (!start || o.timestamp < start) start = o.timestamp;
       if (o.timestamp > end) end = o.timestamp;
     }
     if (o.subtype === 'turn_duration') active += o.durationMs || 0;
+    if (o.type === 'cost-state') { cost = o; stale = false; }
     if (o.type !== 'assistant' || !o.message) continue;
+    stale = true;
     if (o.message.model && o.message.model !== '<synthetic>') models.add(o.message.model);
     if (o.message.usage) usage.set(o.message.id ?? o.uuid, o.message.usage);
   }
   const sum = k => [...usage.values()].reduce((n, u) => n + (u[k] || 0), 0);
-  return {start, end, active, models: [...models], input: sum('input_tokens'), write: sum('cache_creation_input_tokens'),
+  const peak = Math.max(0, ...[...usage.values()].map(u => uncached(u) + (u.cache_read_input_tokens || 0)));
+  return {start, end, active, cost, stale, peak, models: [...models], input: sum('input_tokens'), write: sum('cache_creation_input_tokens'),
     read: sum('cache_read_input_tokens'), output: sum('output_tokens')};
 }
 
@@ -304,6 +394,7 @@ function itemView(item) {
   const [title, body] = blocks.length ? fold(name, blocks) : [h('span', {}, ...marked(name)), ''];
   let raw = null;
   const el = h('section', {className: 'item ' + item.kind + (item.isReply ? ' reply' : '') + (item.result?.is_error || o.isApiErrorMessage ? ' error' : '')});
+  el.dataset.line = rec.line;
   const toggle = h('button', {ariaExpanded: 'false', onclick() {
     if (raw) { raw.remove(); raw = null; }
     else el.append(raw = h('div', {}, item.recs.flatMap(r => [label('Line ' + r.line), textBlock(r.obj)])));
@@ -341,6 +432,10 @@ function renderBody() {
   const body = $('body');
   if (!body) return;
   folds.disconnect();
+  if (state.view === 'summary') {
+    body.replaceChildren(...summaryView());
+    return;
+  }
   const picked = types[state.view];
   const typeOK = t => !picked.size || picked.has(t);
   if (state.view === 'records') {
@@ -354,6 +449,7 @@ function renderBody() {
     $('count').textContent = `${num(shown.length)} of ${num(items.length)} items`;
     const flat = !!query || picked.size > 0;
     $('expand').disabled = flat;
+    body.className = flat ? 'flat' : '';
     body.replaceChildren(...(flat ? shown.map(itemView) : trace.groups.map(g => g.steps ? turnView(g) : itemView(g))));
     if (hidden) body.append(h('p', {className: 'empty'}, `${num(hidden)} bookkeeping records are not shown here. `,
       h('a', {href: link(state.path, 'records')}, 'Show all records')));
@@ -424,8 +520,8 @@ function renderTrace() {
     clearTimeout(timer);
     timer = setTimeout(() => { query = search.value.trim().toLowerCase(); renderBody(); }, 200);
   };
-  const controls = h('div', {className: 'controls'}, tab('conversation', 'Conversation'), tab('records', 'All records'), search);
-  controls.append(typePicker(state.view === 'records' ? trace.records.map(r => kind(r.obj)) : trace.conversation.items.map(itemType)));
+  const controls = h('div', {className: 'controls'}, tab('conversation', 'Conversation'), tab('summary', 'Summary'), tab('records', 'All records'));
+  if (state.view !== 'summary') controls.append(search, typePicker(state.view === 'records' ? trace.records.map(r => kind(r.obj)) : trace.conversation.items.map(itemType)));
   if (state.view === 'conversation') {
     const name = () => expandAll ? 'Collapse all' : 'Expand all';
     const expand = h('button', {id: 'expand', title: 'Show or hide the steps between messages', onclick() {
@@ -436,11 +532,21 @@ function renderTrace() {
     }}, name());
     controls.append(expand);
   }
-  controls.append(h('span', {id: 'count', className: 'dim'}));
+  if (state.view !== 'summary') controls.append(h('span', {id: 'count', className: 'dim'}));
   head.append(controls);
   main.replaceChildren(head, h('div', {id: 'body'}));
   renderBody();
   main.scrollTop = 0;
+  const prompt = state.view === 'conversation' && state.line && main.querySelector(`[data-line="${state.line}"]`);
+  if (prompt) {
+    let frames = 10;
+    const align = () => {
+      const top = Math.max(main.getBoundingClientRect().top, head.getBoundingClientRect().bottom);
+      main.scrollTop += prompt.getBoundingClientRect().top - top - 12;
+      if (--frames && prompt.isConnected) requestAnimationFrame(align);
+    };
+    align();
+  }
   const target = state.line && $('L' + state.line);
   if (target) {
     target.open = true;
@@ -474,7 +580,7 @@ async function get(url) {
 let loading = 0;
 async function route(force) {
   const p = new URLSearchParams(location.hash.slice(1));
-  const next = {path: p.get('path') || '', view: p.get('view') === 'records' ? 'records' : 'conversation', line: +p.get('line') || 0};
+  const next = {path: p.get('path') || '', view: ['records', 'summary'].includes(p.get('view')) ? p.get('view') : 'conversation', line: +p.get('line') || 0};
   const id = ++loading;
   if (!next.path) {
     state = next;

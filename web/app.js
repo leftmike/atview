@@ -271,8 +271,9 @@ function renderTrace() {
   }
   const fact = (k, v) => v ? h('span', {}, `${k}: ${v}`) : null;
   head.append(h('div', {className: 'facts'}, fact('Model', s.models.join(', ')), fact('Started', time(s.start)), fact('Ended', time(s.end)),
-    fact('Active', s.active && span(s.active)), fact('Input', num(s.input)), fact('Cache write', num(s.write)),
-    fact('Cache read', num(s.read)), fact('Output', num(s.output) + ' tokens')));
+    fact('Active', s.active && span(s.active)), fact('Uncached input', `${num(s.input + s.write)} tokens (${num(s.write)} written to cache)`),
+    fact('Cache read', num(s.read) + ' tokens'),
+    fact('Output', num(s.output) + ' tokens')));
   const others = trace.files.filter(f => f.path !== state.path);
   if (others.length) head.append(h('details', {className: 'files'}, h('summary', {}, `Related files (${others.length})`),
     others.map(f => h('div', {}, h('a', {href: link(f.path)}, f.path.split('/').slice(2).join('/')), ' ' + size(f.size)))));

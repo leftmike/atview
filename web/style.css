@@ -38,6 +38,13 @@ h1 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
 .facts { display: flex; flex-wrap: wrap; gap: 2px 16px; color: var(--dim); font-size: 13px; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .controls button.on { border-color: var(--accent); color: var(--accent); }
+.types { position: relative; }
+.types summary { border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px; cursor: pointer; }
+.types > div { position: absolute; z-index: 2; top: calc(100% + 4px); left: 0; width: max-content; max-width: 80vw; max-height: 60vh; overflow: auto; padding: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; box-shadow: 0 4px 16px #0003; }
+.types label { display: flex; gap: 8px; align-items: center; padding: 3px 0; cursor: pointer; }
+.types .sub { padding-left: 22px; }
+.types label span:last-child { margin-left: auto; padding-left: 16px; }
+.types button:disabled { opacity: .5; cursor: default; }
 .files { max-height: 30vh; overflow: auto; font-size: 13px; }
 .empty { color: var(--dim); padding: 20px 0; }
 
@@ -70,6 +77,8 @@ h1 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
   aside { border-right: 0; border-bottom: 1px solid var(--line); }
   main { padding: 0 10px 30px; }
   main > header { position: static; }
+  .controls { position: relative; }
+  .types { position: static; }
   .rec summary { grid-template-columns: 40px minmax(0, 1fr) 60px; }
   .rec summary span:nth-child(2), .rec summary span:nth-child(4) { display: none; }
 }

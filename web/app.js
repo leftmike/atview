@@ -1,15 +1,17 @@
 'use strict';
 
 const CLIP_LINES = 20, CLIP_CHARS = 3000;
+const TOOL = 'Tool: ';
 const BOOKKEEPING = new Set(['attachment', 'data-flow-records', 'api-request', 'api-request-blob', 'api-request-shape',
   'api-request-route', 'mode', 'permission-mode', 'session-owner', 'last-prompt', 'atis-latch', 'ai-title', 'custom-title',
   'file-history-snapshot', 'file-history-delta', 'tools-used', 'call-started', 'cost-state', 'queue-operation', 'derived-from']);
 
+const noTypes = () => ({conversation: new Set(), records: new Set()});
 const $ = id => document.getElementById(id);
 let sessions = [];
 let trace = null;
 let state = {path: '', view: 'conversation', line: 0};
-let query = '', type = '';
+let query = '', types = noTypes();
 
 function h(tag, props, ...kids) {
   const e = Object.assign(document.createElement(tag), props);
@@ -195,6 +197,16 @@ function describe(item) {
   }
 }
 
+function itemType(item) {
+  const b = item.value;
+  if (item.kind === 'event') return kind(item.recs[0].obj);
+  if (b.type === 'tool_use') return TOOL + b.name;
+  if (b.type === 'thinking') return 'Thinking';
+  if (b.type === 'tool_result') return 'Unpaired tool result';
+  const who = item.kind === 'user' ? 'User' : 'Assistant';
+  return b.type === 'text' ? who : `${who}: ${b.type}`;
+}
+
 function eventText(o) {
   if (o.subtype === 'turn_duration' && o.durationMs != null) return `Turn took ${span(o.durationMs)}`;
   if (typeof o.content === 'string') return o.content;
@@ -242,20 +254,57 @@ function recordView(rec) {
 function renderBody() {
   const body = $('body');
   if (!body) return;
+  const picked = types[state.view];
+  const typeOK = t => !picked.size || picked.has(t);
   if (state.view === 'records') {
     const q = rawQuery();
-    const rows = trace.records.filter(r => (!type || kind(r.obj) === type) && (!query || r.raw.toLowerCase().includes(q)));
+    const rows = trace.records.filter(r => typeOK(kind(r.obj)) && (!query || r.raw.toLowerCase().includes(q)));
     $('count').textContent = `${num(rows.length)} of ${num(trace.records.length)} records`;
     body.replaceChildren(...rows.map(recordView));
   } else {
     const {items, hidden} = trace.conversation;
-    const shown = query ? items.filter(i => i.search.includes(query)) : items;
+    const shown = items.filter(i => typeOK(itemType(i)) && (!query || i.search.includes(query)));
     $('count').textContent = `${num(shown.length)} of ${num(items.length)} items`;
     body.replaceChildren(...shown.map(itemView));
     if (hidden) body.append(h('p', {className: 'empty'}, `${num(hidden)} bookkeeping records are not shown here. `,
       h('a', {href: link(state.path, 'records')}, 'Show all records')));
   }
-  if (!body.children.length) body.append(h('p', {className: 'empty'}, query || type ? 'No matches.' : 'This file is empty.'));
+  if (!body.children.length) body.append(h('p', {className: 'empty'}, query || picked.size ? 'No matches.' : 'This file is empty.'));
+}
+
+function typePicker(all) {
+  const picked = types[state.view], counts = new Map(), boxes = [];
+  for (const t of all) counts.set(t, (counts.get(t) || 0) + 1);
+  const title = h('summary', {});
+  const update = () => {
+    for (const {box, members} of boxes) {
+      const n = members.filter(t => picked.has(t)).length;
+      box.checked = n === members.length;
+      box.indeterminate = n > 0 && n < members.length;
+    }
+    title.textContent = !picked.size ? 'All types' : picked.size === 1 ? [...picked][0] : `${picked.size} types`;
+    clear.disabled = !picked.size;
+  };
+  const clear = h('button', {onclick() { picked.clear(); update(); renderBody(); }}, 'Clear');
+  const option = (name, members, className = '') => {
+    const box = h('input', {type: 'checkbox', onchange() {
+      for (const t of members) if (box.checked) picked.add(t); else picked.delete(t);
+      update();
+      renderBody();
+    }});
+    boxes.push({box, members});
+    const count = members.reduce((n, t) => n + counts.get(t), 0);
+    return h('label', {className}, box, h('span', {}, name), h('span', {className: 'dim'}, num(count)));
+  };
+  const byName = (a, b) => a.localeCompare(b);
+  const tools = [...counts.keys()].filter(t => t.startsWith(TOOL)).sort(byName);
+  const names = [...counts.keys()].filter(t => !t.startsWith(TOOL));
+  if (tools.length) names.push('Tools');
+  const options = names.sort(byName).flatMap(t => t === 'Tools' && tools.length
+    ? [option(t, tools), ...tools.map(tool => option(tool.slice(TOOL.length), [tool], 'sub'))]
+    : [option(t, [t])]);
+  update();
+  return h('details', {className: 'types'}, title, h('div', {}, clear, options));
 }
 
 function renderTrace() {
@@ -287,15 +336,7 @@ function renderTrace() {
     timer = setTimeout(() => { query = search.value.trim().toLowerCase(); renderBody(); }, 200);
   };
   const controls = h('div', {className: 'controls'}, tab('conversation', 'Conversation'), tab('records', 'All records'), search);
-  if (state.view === 'records') {
-    const counts = new Map();
-    for (const r of trace.records) counts.set(kind(r.obj), (counts.get(kind(r.obj)) || 0) + 1);
-    const pick = h('select', {ariaLabel: 'Record type'}, h('option', {value: ''}, 'All types'),
-      [...counts].sort((a, b) => b[1] - a[1]).map(([k, n]) => h('option', {value: k}, `${k} (${n})`)));
-    pick.value = type;
-    pick.onchange = () => { type = pick.value; renderBody(); };
-    controls.append(pick);
-  }
+  controls.append(typePicker(state.view === 'records' ? trace.records.map(r => kind(r.obj)) : trace.conversation.items.map(itemType)));
   controls.append(h('span', {id: 'count', className: 'dim'}));
   head.append(controls);
   main.replaceChildren(head, h('div', {id: 'body'}));
@@ -343,7 +384,7 @@ async function route(force) {
     $('main').replaceChildren(h('p', {className: 'empty'}, 'Select a session.'));
     return;
   }
-  if (next.path !== state.path || next.line) query = type = '';
+  if (next.path !== state.path || next.line) { query = ''; types = noTypes(); }
   if (force || !trace || next.path !== state.path) {
     let text;
     try {
@@ -380,6 +421,13 @@ async function load() {
   await route(true);
 }
 
+document.addEventListener('click', e => {
+  for (const d of document.querySelectorAll('.types[open]')) if (!d.contains(e.target)) d.open = false;
+});
+document.addEventListener('keydown', e => {
+  const d = e.key === 'Escape' && document.querySelector('.types[open]');
+  if (d) { d.open = false; d.firstChild.focus(); }
+});
 $('filter').oninput = renderSessions;
 $('reload').onclick = load;
 window.onhashchange = () => route(false);

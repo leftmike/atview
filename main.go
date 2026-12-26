@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
@@ -19,21 +20,41 @@ var webFS embed.FS
 
 func main() {
 	home, _ := os.UserHomeDir()
-	dir := flag.String("dir", filepath.Join(home, ".claude", "projects"), "Claude projects directory")
+	dirs := map[string]*string{
+		"claude": flag.String("claude", filepath.Join(home, ".claude", "projects"), "Claude projects directory"),
+		"codex":  flag.String("codex", filepath.Join(home, ".codex", "sessions"), "Codex sessions directory"),
+	}
 	addr := flag.String("addr", "127.0.0.1:7777", "listen address")
 	flag.Parse()
+	given := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { given[f.Name] = true })
 
-	root, err := os.OpenRoot(*dir)
-	if err != nil {
-		log.Fatal(err)
+	st := newStore()
+	for _, src := range sources {
+		root, err := os.OpenRoot(*dirs[src.name])
+		if errors.Is(err, fs.ErrNotExist) && !given[src.name] {
+			continue
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		st.roots[src.name] = root
+	}
+	if len(st.roots) == 0 {
+		log.Fatal("no trace directories found; use -claude or -codex")
 	}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		log.Fatal(err)
 	}
 	host, _, _ := net.SplitHostPort(*addr)
-	fmt.Printf("atview: serving %s at http://%s\n", *dir, ln.Addr())
-	log.Fatal(http.Serve(ln, newHandler(newStore(root), host)))
+	for _, src := range sources {
+		if st.roots[src.name] != nil {
+			fmt.Printf("atview: %s traces in %s\n", src.name, *dirs[src.name])
+		}
+	}
+	fmt.Printf("atview: serving at http://%s\n", ln.Addr())
+	log.Fatal(http.Serve(ln, newHandler(st, host)))
 }
 
 func newHandler(s *store, host string) http.Handler {

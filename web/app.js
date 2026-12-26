@@ -68,6 +68,33 @@ function textBlock(value, cls = 'box') {
   return box;
 }
 
+const folds = new ResizeObserver(entries => { for (const e of entries) e.target.measure(); });
+
+function fold(name, blocks) {
+  const body = h('div', {}, blocks);
+  const button = h('button', {className: 'fold', disabled: true}, ...marked(name));
+  const parts = [...body.querySelectorAll('pre, .image')];
+  let open = parts.some(p => p.querySelector('mark'));
+  const draw = () => {
+    body.classList.toggle('folded', !open);
+    button.ariaExpanded = button.disabled ? null : String(open);
+  };
+  body.measure = () => {
+    body.classList.add('folded');
+    button.disabled = !parts.some(p => p.scrollHeight > p.clientHeight + 1);
+    draw();
+  };
+  button.onclick = () => { open = !open; draw(); };
+  draw();
+  if (parts.length) folds.observe(body);
+  return [button, body];
+}
+
+function section(name, blocks, bad) {
+  const [button, body] = fold(name, blocks);
+  return [h('div', {className: bad ? 'label bad' : 'label'}, button), body];
+}
+
 function parse(text) {
   const records = [];
   text.split('\n').forEach((raw, i) => {
@@ -145,7 +172,7 @@ const label = (text, bad) => h('div', {className: bad ? 'label bad' : 'label'}, 
 function image(b) {
   const s = b.source;
   if (s?.type === 'base64' && /^image\/(png|jpeg|gif|webp)$/.test(s.media_type)) {
-    return h('img', {src: `data:${s.media_type};base64,${s.data}`, alt: 'Image from trace'});
+    return h('div', {className: 'image'}, h('img', {src: `data:${s.media_type};base64,${s.data}`, alt: 'Image from trace'}));
   }
   return textBlock(b);
 }
@@ -153,18 +180,21 @@ function image(b) {
 function toolInput(b) {
   const input = b.input && typeof b.input === 'object' ? b.input : {input: b.input};
   const out = [], rest = {...input};
+  let name = 'Input';
   const take = k => { const v = rest[k]; delete rest[k]; return v; };
   const is = (...keys) => keys.every(k => typeof input[k] === 'string');
   if (b.name === 'Bash' && is('command')) {
-    if (is('description')) out.push(label(take('description')));
+    if (is('description')) name = take('description');
     out.push(textBlock('$ ' + take('command')));
   } else if (b.name === 'Edit' && is('file_path', 'old_string', 'new_string')) {
-    out.push(label(take('file_path')), textBlock(take('old_string'), 'box del'), textBlock(take('new_string'), 'box add'));
+    name = take('file_path');
+    out.push(textBlock(take('old_string'), 'box del'), textBlock(take('new_string'), 'box add'));
   } else if (b.name === 'Write' && is('file_path', 'content')) {
-    out.push(label(take('file_path')), textBlock(take('content'), 'box add'));
+    name = take('file_path');
+    out.push(textBlock(take('content'), 'box add'));
   }
   if (Object.keys(rest).length) out.push(textBlock(rest));
-  return out;
+  return section(name, out);
 }
 
 function relatedLinks(rec, text) {
@@ -177,9 +207,10 @@ function relatedLinks(rec, text) {
 
 function toolResult(b, rec) {
   const blocks = blocksOf(b.content);
-  const out = [label(b.is_error ? 'Error result' : blocks.length ? 'Result' : 'Empty result', b.is_error)];
+  const out = [];
   for (const c of blocks) out.push(c.type === 'text' ? textBlock(c.text) : c.type === 'image' ? image(c) : textBlock(c));
-  return out.concat(relatedLinks(rec, strings(b.content).join('\n')));
+  const name = b.is_error ? 'Error result' : blocks.length ? 'Result' : 'Empty result';
+  return [...section(name, out, b.is_error), ...relatedLinks(rec, strings(b.content).join('\n'))];
 }
 
 function describe(item) {
@@ -190,9 +221,9 @@ function describe(item) {
     case 'text': return [who, [textBlock(b.text, 'body')]];
     case 'image': return [who, [image(b)]];
     case 'thinking': return b.thinking ? ['Thinking', [textBlock(b.thinking)]] : ['Thinking (text not recorded)', []];
-    case 'tool_use': return [b.name, [...toolInput(b),
+    case 'tool_use': return [b.name, [], [...toolInput(b),
       ...(item.result ? toolResult(item.result, item.recs[1]) : [label('No result recorded')])]];
-    case 'tool_result': return ['Unpaired tool result', toolResult(b, item.recs[0])];
+    case 'tool_result': return ['Unpaired tool result', [], toolResult(b, item.recs[0])];
     default: return [`${who}: ${b.type}`, [textBlock(b)]];
   }
 }
@@ -215,7 +246,8 @@ function eventText(o) {
 
 function itemView(item) {
   const rec = item.recs[0], o = rec.obj;
-  const [name, body] = describe(item);
+  const [name, blocks, extra = []] = describe(item);
+  const [title, body] = blocks.length ? fold(name, blocks) : [h('span', {}, ...marked(name)), ''];
   let raw = null;
   const el = h('section', {className: 'item ' + item.kind + (item.result?.is_error || o.isApiErrorMessage ? ' error' : '')});
   const toggle = h('button', {ariaExpanded: 'false', onclick() {
@@ -223,9 +255,9 @@ function itemView(item) {
     else el.append(raw = h('div', {}, item.recs.flatMap(r => [label('Line ' + r.line), textBlock(r.obj)])));
     toggle.ariaExpanded = String(!!raw);
   }}, 'raw');
-  el.append(h('div', {className: 'head'}, h('b', {}, ...marked(name)), item.note, o.isSidechain ? 'sidechain' : '',
+  el.append(h('div', {className: 'head'}, h('b', {}, title), item.note, o.isSidechain ? 'sidechain' : '',
     o.isApiErrorMessage ? 'API error' : '', h('span', {}, time(o.timestamp)), h('span', {className: 'space'}),
-    h('a', {href: link(state.path, 'records', rec.line), title: 'Show in all records'}, '#' + rec.line), toggle), ...body);
+    h('a', {href: link(state.path, 'records', rec.line), title: 'Show in all records'}, '#' + rec.line), toggle), body, ...extra);
   if (item.kind !== 'event') for (const p of el.querySelectorAll('.body pre')) p.className = 'text';
   return el;
 }
@@ -254,6 +286,7 @@ function recordView(rec) {
 function renderBody() {
   const body = $('body');
   if (!body) return;
+  folds.disconnect();
   const picked = types[state.view];
   const typeOK = t => !picked.size || picked.has(t);
   if (state.view === 'records') {

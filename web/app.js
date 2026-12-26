@@ -11,7 +11,7 @@ const $ = id => document.getElementById(id);
 let sessions = [];
 let trace = null;
 let state = {path: '', view: 'conversation', line: 0};
-let query = '', types = noTypes();
+let query = '', types = noTypes(), expandAll = false;
 
 function h(tag, props, ...kids) {
   const e = Object.assign(document.createElement(tag), props);
@@ -213,10 +213,63 @@ function toolResult(b, rec) {
   return [...section(name, out, b.is_error), ...relatedLinks(rec, strings(b.content).join('\n'))];
 }
 
+function speaker(item) {
+  const o = item.recs[0].obj;
+  if (item.kind !== 'user') return 'Assistant';
+  return o.isCompactSummary ? 'Compaction summary' : o.isMeta ? 'User (meta)' : 'User';
+}
+
+function groupSteps(items) {
+  const out = [];
+  let turn = [], split = false;
+  const flush = turnEnds => {
+    const last = turn.findLastIndex(i => i.kind === 'assistant');
+    const reply = turnEnds && last >= 0 && turn[last].value.type === 'text' && !turn[last].recs[0].obj.isApiErrorMessage ? turn[last] : null;
+    if (reply) reply.isReply = true;
+    const steps = turn.filter(i => i !== reply && !i.recs[0].obj.isApiErrorMessage);
+    const real = steps.filter(i => i.kind !== 'event');
+    if (!steps.length) out.push(...turn);
+    else {
+      const took = steps.find(i => i.recs[0].obj.subtype === 'turn_duration')?.recs[0].obj.durationMs;
+      const group = {steps, real, rest: turn.filter(i => !steps.includes(i)), took: split || !turnEnds ? 0 : took, unfinished: turnEnds && last >= 0 && !reply, open: expandAll};
+      out.push(group);
+    }
+    turn = [];
+    split = !turnEnds;
+  };
+  for (const item of items) {
+    if (item.kind === 'user' && item.value.type !== 'tool_result' && speaker(item) === 'User') {
+      flush(!item.note);
+      out.push(item);
+    } else turn.push(item);
+  }
+  flush(true);
+  return out;
+}
+
+function stepsView(group) {
+  const counts = new Map();
+  const counted = group.real.length ? group.real : group.steps;
+  const total = `${num(counted.length)} ${group.real.length ? 'step' : 'event'}${counted.length === 1 ? '' : 's'}`;
+  for (const i of counted) {
+    const t = i.kind === 'user' && i.value.type === 'text' ? speaker(i) : itemType(i).replace(TOOL, '');
+    counts.set(t, (counts.get(t) || 0) + 1);
+  }
+  const errors = group.real.filter(i => i.result?.is_error).length;
+  const notes = [[...counts].map(([t, n]) => `${t} ${n}`).join(' · '), group.took && span(group.took)].filter(Boolean).join(' · ');
+  const d = h('details', {className: 'steps', open: group.open}, h('summary', {}, h('b', {}, total),
+    h('span', {}, notes), errors ? h('span', {className: 'bad'}, errors === 1 ? '1 error' : `${num(errors)} errors`) : null,
+    group.unfinished ? h('span', {className: 'bad'}, 'No final reply') : null));
+  const draw = () => { if (d.open && d.children.length === 1) d.append(h('div', {}, group.steps.map(itemView))); };
+  d.ontoggle = () => { group.open = d.open; draw(); };
+  draw();
+  return h('div', {className: 'turn'}, d, group.rest.map(itemView));
+}
+
 function describe(item) {
   const b = item.value, o = item.recs[0].obj;
   if (item.kind === 'event') return [kind(o), [textBlock(eventText(o))]];
-  const who = item.kind === 'user' ? (o.isCompactSummary ? 'Compaction summary' : o.isMeta ? 'User (meta)' : 'User') : 'Assistant';
+  const who = speaker(item);
   switch (b.type) {
     case 'text': return [who, [textBlock(b.text, 'body')]];
     case 'image': return [who, [image(b)]];
@@ -249,7 +302,7 @@ function itemView(item) {
   const [name, blocks, extra = []] = describe(item);
   const [title, body] = blocks.length ? fold(name, blocks) : [h('span', {}, ...marked(name)), ''];
   let raw = null;
-  const el = h('section', {className: 'item ' + item.kind + (item.result?.is_error || o.isApiErrorMessage ? ' error' : '')});
+  const el = h('section', {className: 'item ' + item.kind + (item.isReply ? ' reply' : '') + (item.result?.is_error || o.isApiErrorMessage ? ' error' : '')});
   const toggle = h('button', {ariaExpanded: 'false', onclick() {
     if (raw) { raw.remove(); raw = null; }
     else el.append(raw = h('div', {}, item.recs.flatMap(r => [label('Line ' + r.line), textBlock(r.obj)])));
@@ -298,7 +351,9 @@ function renderBody() {
     const {items, hidden} = trace.conversation;
     const shown = items.filter(i => typeOK(itemType(i)) && (!query || i.search.includes(query)));
     $('count').textContent = `${num(shown.length)} of ${num(items.length)} items`;
-    body.replaceChildren(...shown.map(itemView));
+    const flat = !!query || picked.size > 0;
+    $('expand').disabled = flat;
+    body.replaceChildren(...(flat ? shown.map(itemView) : trace.groups.map(g => g.steps ? stepsView(g) : itemView(g))));
     if (hidden) body.append(h('p', {className: 'empty'}, `${num(hidden)} bookkeeping records are not shown here. `,
       h('a', {href: link(state.path, 'records')}, 'Show all records')));
   }
@@ -370,6 +425,16 @@ function renderTrace() {
   };
   const controls = h('div', {className: 'controls'}, tab('conversation', 'Conversation'), tab('records', 'All records'), search);
   controls.append(typePicker(state.view === 'records' ? trace.records.map(r => kind(r.obj)) : trace.conversation.items.map(itemType)));
+  if (state.view === 'conversation') {
+    const name = () => expandAll ? 'Collapse all' : 'Expand all';
+    const expand = h('button', {id: 'expand', title: 'Show or hide the steps between messages', onclick() {
+      expandAll = !expandAll;
+      expand.textContent = name();
+      for (const g of trace.groups) if (g.steps) g.open = expandAll;
+      renderBody();
+    }}, name());
+    controls.append(expand);
+  }
   controls.append(h('span', {id: 'count', className: 'dim'}));
   head.append(controls);
   main.replaceChildren(head, h('div', {id: 'body'}));
@@ -436,6 +501,7 @@ async function route(force) {
     if (next.path.endsWith('.jsonl')) {
       trace.records = parse(text);
       trace.conversation = conversation(trace.records);
+      trace.groups = groupSteps(trace.conversation.items);
       trace.summary = summarize(trace.records);
     } else trace.text = text;
   }

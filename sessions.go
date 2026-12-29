@@ -43,11 +43,13 @@ type source struct {
 	name     string
 	locate   func(p string) (id string, main, ok bool)
 	readMeta func(io.Reader) meta
+	read     func(*conversation, []*record)
+	labels   labels
 }
 
 var sources = []source{
-	{"claude", locateClaude, readClaudeMeta},
-	{"codex", locateCodex, readCodexMeta},
+	{"claude", locateClaude, readClaudeMeta, readClaude, claudeLabels},
+	{"codex", locateCodex, readCodexMeta, readCodex, codexLabels},
 }
 
 func locateClaude(p string) (id string, main, ok bool) {
@@ -286,25 +288,32 @@ func promptText(raw json.RawMessage) string {
 	return text
 }
 
-func (s *store) serveFile(w http.ResponseWriter, r *http.Request) {
-	name, p, _ := strings.Cut(r.URL.Query().Get("path"), "/")
+// open opens a trace file by its source and path, refusing anything that is not
+// part of a session.
+func (s *store) open(name string) (source, *os.File, fs.FileInfo, bool) {
+	name, p, _ := strings.Cut(name, "/")
 	i := slices.IndexFunc(sources, func(src source) bool { return src.name == name })
 	root := s.roots[name]
 	if i < 0 || root == nil || !fs.ValidPath(p) {
-		http.NotFound(w, r)
-		return
+		return source{}, nil, nil, false
 	}
 	if _, _, ok := sources[i].locate(p); !ok {
-		http.NotFound(w, r)
-		return
+		return source{}, nil, nil, false
 	}
 	info, err := root.Stat(p)
 	if err != nil || !info.Mode().IsRegular() {
-		http.NotFound(w, r)
-		return
+		return source{}, nil, nil, false
 	}
 	f, err := root.Open(p)
 	if err != nil {
+		return source{}, nil, nil, false
+	}
+	return sources[i], f, info, true
+}
+
+func (s *store) serveFile(w http.ResponseWriter, r *http.Request) {
+	_, f, info, ok := s.open(r.URL.Query().Get("path"))
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}

@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-const trace = `{"type":"mode","mode":"normal"}
+const claudeTrace = `{"type":"mode","mode":"normal"}
 {"type":"user","isMeta":true,"cwd":"/work/x","timestamp":"2026-01-02T00:00:00Z","message":{"content":"meta"}}
 {"type":"user","timestamp":"2026-01-01T00:00:00Z","message":{"content":"<command-name>/clear</command-name>"}}
 {"type":"user","timestamp":"2026-01-03T00:00:00Z","message":{"content":[{"type":"text","text":"hello\n there"}]}}
@@ -39,9 +39,9 @@ func setup(t *testing.T) (http.Handler, string) {
 		}
 	}
 	write("secret.jsonl", "secret")
-	write("projects/p/s1.jsonl", trace)
+	write("projects/p/s1.jsonl", claudeTrace)
 	write("projects/p/s1/tool-results/a.txt", "output")
-	write("projects/p/s2/subagents/agent-1.jsonl", trace)
+	write("projects/p/s2/subagents/agent-1.jsonl", claudeTrace)
 	write("projects/p/memory/MEMORY.md", "memory")
 	write("projects/p/sessions-index.json", "{}")
 	write("codex/2026/02/01/rollout-c1.jsonl", codexTrace)
@@ -107,7 +107,7 @@ func TestSessions(t *testing.T) {
 		t.Errorf("claude session = %+v", ss["s1"])
 	}
 
-	updated := trace + "\n" + `{"type":"custom-title","customTitle":"mine"}`
+	updated := claudeTrace + "\n" + `{"type":"custom-title","customTitle":"mine"}`
 	if err := os.WriteFile(filepath.Join(dir, "p", "s1.jsonl"), []byte(updated), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestFile(t *testing.T) {
 			t.Errorf("%q leaked", p)
 		}
 	}
-	if got := get(h, "/api/file?path=claude/p/s1.jsonl", "localhost").Body.String(); got != trace {
+	if got := get(h, "/api/file?path=claude/p/s1.jsonl", "localhost").Body.String(); got != claudeTrace {
 		t.Errorf("file not served verbatim: %q", got)
 	}
 }

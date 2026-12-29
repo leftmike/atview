@@ -2,7 +2,6 @@
 
 const CLIP_LINES = 20, CLIP_CHARS = 3000;
 const TOOL = 'Tool: ';
-const ADAPTERS = {claude, codex};
 
 const noTypes = () => ({conversation: new Set(), records: new Set()});
 const $ = id => document.getElementById(id);
@@ -94,20 +93,18 @@ function section(name, blocks, bad) {
   return [h('div', {className: bad ? 'label bad' : 'label'}, button), body];
 }
 
-function parse(text) {
-  const records = [];
-  text.split('\n').forEach((raw, i) => {
-    if (!raw.trim()) return;
-    let obj = null;
-    try { obj = JSON.parse(raw); } catch {}
-    if (obj === null || typeof obj !== 'object') obj = {type: 'unparsed line', raw};
-    records.push({line: i + 1, raw, obj});
-  });
-  return records;
+// The trace has no raw records, so fetch the file the first time one is needed.
+function loadRaw(t) {
+  return t.raw ??= get('api/file?path=' + encodeURIComponent(t.path)).then(r => r.text()).then(text => {
+    const lines = text.split('\n');
+    for (const r of t.records) r.raw = lines[r.line - 1] ?? '';
+  }).catch(e => { t.raw = null; throw e; });
 }
 
-const adapter = () => trace.adapter;
-const kind = o => adapter().kind(o);
+function rawBlock(rec) {
+  try { return textBlock(JSON.parse(rec.raw)); } catch { return textBlock(rec.raw); }
+}
+
 const inside = path => path.split('/').slice(3).join('/');
 
 function strings(v, out = []) {
@@ -116,7 +113,11 @@ function strings(v, out = []) {
   return out;
 }
 
-const blocksOf = c => typeof c === 'string' ? [{type: 'text', text: c}] : Array.isArray(c) ? c : c == null ? [] : [c];
+const blockText = b => [b.text ?? '', ...strings(b.data)].join('\n');
+const resultText = r => r.blocks.map(blockText).join('\n');
+const searchText = i => [i.name ?? '', blockText(i), i.tool ? [i.tool.title, ...i.tool.input.map(blockText)].join('\n') : '',
+  i.result ? resultText(i.result) : ''].join('\n').toLowerCase();
+const speaker = i => i.kind === 'event' ? 'event' : i.role === 'Assistant' ? 'assistant' : 'user';
 
 const uncached = u => u.input + u.write;
 
@@ -128,20 +129,21 @@ function usageOf(items) {
 }
 
 const activeTime = items => items.reduce((n, i) => n + (i.took || 0), 0);
-const failed = item => !!(item.result?.is_error || item.apiError);
+const toolFailed = item => item.kind === 'tool' && !!item.result?.error;
+const failed = item => toolFailed(item) || !!item.apiError;
 
 function turnRows(groups) {
   const turns = [];
   for (const g of groups) {
     let t = turns.at(-1);
     if (!g.steps) {
-      const text = g.value.type === 'text' ? g.value.text : '';
-      const same = t && (g.queued || t.rec === g.recs[0] || text.startsWith('[Request interrupted'));
-      if (!same) turns.push(t = {rec: g.recs[0], prompt: '', steps: 0, items: []});
+      const text = g.kind === 'text' ? g.text ?? '' : '';
+      const same = t && (g.queued || t.line === g.lines[0] || text.startsWith('[Request interrupted'));
+      if (!same) turns.push(t = {line: g.lines[0], prompt: '', steps: 0, items: []});
       t.prompt ||= text.trim();
       t.items.push(g);
     } else {
-      if (!t) turns.push(t = {rec: (g.steps[0] || g.rest[0]).recs[0], prompt: '(no prompt)', bare: true, steps: 0, items: []});
+      if (!t) turns.push(t = {line: (g.steps[0] || g.rest[0]).lines[0], prompt: '(no prompt)', bare: true, steps: 0, items: []});
       t.steps += g.real.length;
       t.items.push(...g.steps, ...g.rest);
     }
@@ -150,7 +152,7 @@ function turnRows(groups) {
     Object.assign(t, usageOf(t.items));
     t.took = activeTime(t.items);
     t.errors = t.items.filter(failed).length;
-    t.replied = t.items.some(i => i.kind === 'assistant');
+    t.replied = t.items.some(i => speaker(i) === 'assistant');
   }
   return turns.filter(t => t.replied || t.errors || !(t.bare || t.prompt.startsWith('<')));
 }
@@ -158,16 +160,15 @@ function turnRows(groups) {
 function toolRows(items) {
   const tools = new Map(), files = new Map();
   for (const i of items) {
-    if (i.value?.type !== 'tool_use') continue;
-    const name = i.value.name;
+    if (i.kind !== 'tool') continue;
+    const name = i.name ?? '';
     if (!tools.has(name)) tools.set(name, {name, calls: 0, ms: 0, errors: 0});
     const t = tools.get(name);
     t.calls++;
     if (!i.result) continue;
-    const [call, done] = i.recs.map(r => r.obj);
-    t.ms += Math.max(0, new Date(done.timestamp) - new Date(call.timestamp)) || 0;
-    if (i.result.is_error) t.errors++;
-    for (const e of i.edits || []) {
+    t.ms += Math.max(0, new Date(i.end) - new Date(i.time)) || 0;
+    if (i.result.error) t.errors++;
+    for (const e of i.tool.edits || []) {
       if (!files.has(e.path)) files.set(e.path, {path: e.path, edits: new Map(), added: 0, removed: 0});
       const f = files.get(e.path);
       f.edits.set(name, (f.edits.get(name) || 0) + 1);
@@ -186,13 +187,13 @@ function table(title, heads, rows) {
 }
 
 function costText(cost) {
-  if (!cost) return adapter().noCost;
+  if (!cost) return trace.labels.noCost;
   const {usd, atLeast, stale} = cost;
   return (atLeast ? 'at least ' : '') + (usd > 0 && usd < 0.01 ? '<$0.01' : '$' + usd.toFixed(2)) + (stale ? ' (before latest activity)' : '');
 }
 
 function summaryView() {
-  const s = trace.summary, turns = turnRows(trace.groups), {tools, files} = toolRows(trace.conversation.items);
+  const s = trace.summary, turns = turnRows(trace.groups), {tools, files} = toolRows(trace.items);
   const errors = n => n ? h('span', {className: 'bad'}, num(n)) : '';
   const total = (k, v) => h('div', {}, h('dt', {}, k), h('dd', {}, v));
   return [
@@ -200,56 +201,28 @@ function summaryView() {
       total('Active', s.active ? span(s.active) : 'not recorded'), total('Peak context', num(s.peak) + ' tokens'),
       total('Errors', num(turns.reduce((n, t) => n + t.errors, 0)))),
     table('Turns', ['Prompt', 'Steps', 'Time', 'Uncached input', 'Output', 'Errors'], turns.map(t => [
-      h('a', {href: link(state.path, 'conversation', t.rec.line), title: t.prompt.slice(0, 500)}, t.prompt.slice(0, 200) || '(image)'),
+      h('a', {href: link(state.path, 'conversation', t.line), title: t.prompt.slice(0, 500)}, t.prompt.slice(0, 200) || '(image)'),
       num(t.steps), t.took ? span(t.took) : '', num(t.input), num(t.output), errors(t.errors)])),
     table('Tools', ['Tool', 'Calls', 'Time (approx.)', 'Errors'], tools.map(t => [t.name, num(t.calls), span(t.ms), errors(t.errors)])),
-    table('Files changed with ' + adapter().edits, ['File', 'Edits', 'Added', 'Removed'], files.map(f => [f.path,
+    table('Files changed with ' + trace.labels.edits, ['File', 'Edits', 'Added', 'Removed'], files.map(f => [f.path,
       [...f.edits].map(([n, c]) => `${n} ${c}`).join(' · '), '+' + num(f.added), '−' + num(f.removed)])),
-    tools.length ? h('p', {className: 'dim'}, `Tool time runs from call to result, including any wait for approval. Files changed through other tools, such as ${adapter().shell}, are not listed.`) : '',
+    tools.length ? h('p', {className: 'dim'}, `Tool time runs from call to result, including any wait for approval. Files changed through other tools, such as ${trace.labels.shell}, are not listed.`) : '',
   ].filter(Boolean);
 }
 
-function summarize(records, {items, models, cost}) {
-  let start = '', end = '';
-  for (const {obj: {timestamp: t}} of records) {
-    if (typeof t !== 'string') continue;
-    if (!start || t < start) start = t;
-    if (t > end) end = t;
-  }
-  return {start, end, active: activeTime(items), models, cost, ...usageOf(items)};
-}
+const summarize = ({start, end, items, models, cost}) =>
+  ({start, end, active: activeTime(items), models, cost, ...usageOf(items)});
 
 const label = (text, bad) => h('div', {className: bad ? 'label bad' : 'label'}, ...marked(text));
 
-function image(b) {
-  const s = b.source;
-  if (s?.type === 'base64' && /^image\/(png|jpeg|gif|webp)$/.test(s.media_type)) {
-    return h('div', {className: 'image'}, h('img', {src: `data:${s.media_type};base64,${s.data}`, alt: 'Image from trace'}));
-  }
-  return textBlock(b);
-}
+const BOX = {add: 'box add', del: 'box del'};
 
-function toolInput(b) {
-  if (typeof b.input === 'string') return section('Input', [textBlock(b.input)]);
-  const input = b.input && typeof b.input === 'object' ? b.input : {input: b.input};
-  const out = [], rest = {...input};
-  let name = 'Input';
-  const take = k => { const v = rest[k]; delete rest[k]; return v; };
-  const is = (...keys) => keys.every(k => typeof input[k] === 'string');
-  if (b.name === 'exec_command' && is('cmd')) {
-    out.push(textBlock('$ ' + take('cmd')));
-  } else if (b.name === 'Bash' && is('command')) {
-    if (is('description')) name = take('description');
-    out.push(textBlock('$ ' + take('command')));
-  } else if (b.name === 'Edit' && is('file_path', 'old_string', 'new_string')) {
-    name = take('file_path');
-    out.push(textBlock(take('old_string'), 'box del'), textBlock(take('new_string'), 'box add'));
-  } else if (b.name === 'Write' && is('file_path', 'content')) {
-    name = take('file_path');
-    out.push(textBlock(take('content'), 'box add'));
+function blockView(b) {
+  if (b.image && /^image\/(png|jpeg|gif|webp)$/.test(b.image.mediaType)) {
+    return h('div', {className: 'image'}, h('img', {src: `data:${b.image.mediaType};base64,${b.image.data}`, alt: 'Image from trace'}));
   }
-  if (Object.keys(rest).length) out.push(textBlock(rest));
-  return section(name, out);
+  const text = b.data ?? b.image ?? b.text ?? '';
+  return textBlock(b.style === 'command' ? '$ ' + text : text, BOX[b.style]);
 }
 
 function relatedLinks(agent, text) {
@@ -259,20 +232,17 @@ function relatedLinks(agent, text) {
   }).map(f => h('div', {className: 'label'}, h('a', {href: link(f.path)}, 'Open ' + inside(f.path))));
 }
 
-function toolResult(b, agent) {
-  const blocks = blocksOf(b.content);
-  const out = [];
-  for (const c of blocks) out.push(c.type === 'text' ? textBlock(c.text) : c.type === 'image' ? image(c) : textBlock(c));
-  const name = b.is_error ? 'Error result' : blocks.length ? 'Result' : 'Empty result';
-  return [...section(name, out, b.is_error), ...relatedLinks(agent, strings(b.content).join('\n'))];
+function toolResult(r) {
+  const name = r.error ? 'Error result' : r.blocks.length ? 'Result' : 'Empty result';
+  return [...section(name, r.blocks.map(blockView), r.error), ...relatedLinks(r.agent, resultText(r))];
 }
 
 function groupSteps(items) {
   const out = [];
   let turn = [], split = false;
   const flush = turnEnds => {
-    const last = turn.findLastIndex(i => i.kind === 'assistant');
-    const reply = turnEnds && last >= 0 && turn[last].value.type === 'text' && !turn[last].apiError ? turn[last] : null;
+    const last = turn.findLastIndex(i => speaker(i) === 'assistant');
+    const reply = turnEnds && last >= 0 && turn[last].kind === 'text' && !turn[last].apiError ? turn[last] : null;
     if (reply) reply.isReply = true;
     const steps = turn.filter(i => i !== reply && !i.apiError);
     const real = steps.filter(i => i.kind !== 'event');
@@ -300,10 +270,10 @@ function turnView(group) {
   const counted = group.real.length ? group.real : group.steps;
   const total = `${num(counted.length)} ${group.real.length ? 'step' : 'event'}${counted.length === 1 ? '' : 's'}`;
   for (const i of counted) {
-    const t = i.kind === 'user' && i.value.type === 'text' ? i.who : itemType(i).replace(TOOL, '');
+    const t = speaker(i) === 'user' && i.kind === 'text' ? i.who : itemType(i).replace(TOOL, '');
     counts.set(t, (counts.get(t) || 0) + 1);
   }
-  const errors = group.real.filter(i => i.result?.is_error).length;
+  const errors = group.real.filter(toolFailed).length;
   const notes = [[...counts].map(([t, n]) => `${t} ${n}`).join(' · '), group.took && span(group.took)].filter(Boolean).join(' · ');
   const d = h('details', {className: 'steps', open: group.open}, h('summary', {}, h('b', {}, total),
     h('span', {}, notes), errors ? h('span', {className: 'bad'}, errors === 1 ? '1 error' : `${num(errors)} errors`) : null,
@@ -315,49 +285,53 @@ function turnView(group) {
 }
 
 function describe(item) {
-  const b = item.value, o = item.recs[0].obj;
-  if (item.kind === 'event') return [kind(o), [textBlock(eventText(o))]];
-  const who = item.who;
-  switch (b.type) {
-    case 'text': return [who, [textBlock(b.text, 'body')]];
-    case 'image': return [who, [image(b)]];
-    case 'thinking': return b.thinking ? ['Thinking', [textBlock(b.thinking)]] : ['Thinking (text not recorded)', []];
-    case 'tool_use': return [b.name, [], [...toolInput(b),
-      ...(item.result ? toolResult(item.result, item.agent) : [label('No result recorded')])]];
-    case 'tool_result': return ['Unpaired tool result', [], toolResult(b)];
-    default: return [`${who}: ${b.type}`, [textBlock(b)]];
+  switch (item.kind) {
+    case 'event': return [item.name, [blockView(item)]];
+    case 'text': return [item.who, [textBlock(item.text ?? '', 'body')]];
+    case 'image': return [item.who, [blockView(item)]];
+    case 'thinking': return item.text ? ['Thinking', [blockView(item)]] : ['Thinking (text not recorded)', []];
+    case 'tool': return [item.name ?? '', [], [...section(item.tool.title, item.tool.input.map(blockView)),
+      ...(item.result ? toolResult(item.result) : [label('No result recorded')])]];
+    case 'result': return ['Unpaired tool result', [], toolResult(item.result)];
+    default: return [`${item.who}: ${item.name}`, [blockView(item)]];
   }
 }
 
 function itemType(item) {
-  const b = item.value;
-  if (item.kind === 'event') return kind(item.recs[0].obj);
-  if (b.type === 'tool_use') return TOOL + b.name;
-  if (b.type === 'thinking') return 'Thinking';
-  if (b.type === 'tool_result') return 'Unpaired tool result';
-  return b.type === 'text' ? item.role : `${item.role}: ${b.type}`;
-}
-
-function eventText(o) {
-  if (typeof o.content === 'string') return o.content;
-  return o;
+  switch (item.kind) {
+    case 'event': return item.name;
+    case 'tool': return TOOL + (item.name ?? '');
+    case 'thinking': return 'Thinking';
+    case 'result': return 'Unpaired tool result';
+    case 'text': return item.role;
+    default: return `${item.role}: ${item.name ?? item.kind}`;
+  }
 }
 
 function itemView(item) {
-  const rec = item.recs[0], o = rec.obj;
+  const line = item.lines[0];
   const [name, blocks, extra = []] = describe(item);
   const [title, body] = blocks.length ? fold(name, blocks) : [h('span', {}, ...marked(name)), ''];
   let raw = null;
-  const el = h('section', {className: 'item ' + item.kind + (item.isReply ? ' reply' : '') + (failed(item) ? ' error' : '')});
-  el.dataset.line = rec.line;
-  const toggle = h('button', {ariaExpanded: 'false', onclick() {
+  const el = h('section', {className: 'item ' + speaker(item) + (item.isReply ? ' reply' : '') + (failed(item) ? ' error' : '')});
+  el.dataset.line = line;
+  const toggle = h('button', {ariaExpanded: 'false', async onclick() {
     if (raw) { raw.remove(); raw = null; }
-    else el.append(raw = h('div', {}, item.recs.flatMap(r => [label('Line ' + r.line), textBlock(r.obj)])));
+    else {
+      const box = raw = h('div', {}, label('Loading…')), t = trace;
+      el.append(box);
+      try {
+        await loadRaw(t);
+        box.replaceChildren(...t.records.filter(r => item.lines.includes(r.line)).flatMap(r => [label('Line ' + r.line), rawBlock(r)]));
+      } catch (e) {
+        box.replaceChildren(label('Could not load the raw records: ' + e.message, true));
+      }
+    }
     toggle.ariaExpanded = String(!!raw);
   }}, 'raw');
   el.append(h('div', {className: 'head'}, h('b', {}, title), item.note,
-    item.apiError ? 'API error' : '', h('span', {}, time(o.timestamp)), h('span', {className: 'space'}),
-    h('a', {href: link(state.path, 'records', rec.line), title: 'Show in all records'}, '#' + rec.line), toggle), body, ...extra);
+    item.apiError ? 'API error' : '', h('span', {}, time(item.time)), h('span', {className: 'space'}),
+    h('a', {href: link(state.path, 'records', line), title: 'Show in all records'}, '#' + line), toggle), body, ...extra);
   if (item.kind !== 'event') for (const p of el.querySelectorAll('.body pre')) p.className = 'text';
   return el;
 }
@@ -367,17 +341,17 @@ function snippet(rec) {
     const i = rec.raw.toLowerCase().indexOf(rawQuery());
     if (i >= 0) return (i > 30 ? '…' : '') + rec.raw.slice(Math.max(0, i - 30), i + 200);
   }
-  return adapter().preview(rec.obj).slice(0, 200);
+  return rec.preview;
 }
 
 const rawQuery = () => JSON.stringify(query).slice(1, -1);
 
 function recordView(rec) {
   const d = h('details', {className: 'rec', id: 'L' + rec.line},
-    h('summary', {}, h('span', {className: 'dim'}, String(rec.line)), h('span', {className: 'dim'}, time(rec.obj.timestamp)),
-      h('span', {}, kind(rec.obj)), h('span', {className: 'dim'}, ...marked(snippet(rec))),
-      h('span', {className: 'dim'}, size(rec.raw.length))));
-  d.ontoggle = () => { if (d.open && d.children.length === 1) d.append(textBlock(rec.obj)); };
+    h('summary', {}, h('span', {className: 'dim'}, String(rec.line)), h('span', {className: 'dim'}, time(rec.time)),
+      h('span', {}, rec.kind), h('span', {className: 'dim'}, ...marked(snippet(rec))),
+      h('span', {className: 'dim'}, size(rec.size))));
+  d.ontoggle = () => { if (d.open && d.children.length === 1) d.append(rawBlock(rec)); };
   return d;
 }
 
@@ -393,11 +367,11 @@ function renderBody() {
   const typeOK = t => !picked.size || picked.has(t);
   if (state.view === 'records') {
     const q = rawQuery();
-    const rows = trace.records.filter(r => typeOK(kind(r.obj)) && (!query || r.raw.toLowerCase().includes(q)));
+    const rows = trace.records.filter(r => typeOK(r.kind) && (!query || r.raw.toLowerCase().includes(q)));
     $('count').textContent = `${num(rows.length)} of ${num(trace.records.length)} records`;
     body.replaceChildren(...rows.map(recordView));
   } else {
-    const {items, hidden} = trace.conversation;
+    const {items, hidden} = trace;
     const shown = items.filter(i => typeOK(itemType(i)) && (!query || i.search.includes(query)));
     $('count').textContent = `${num(shown.length)} of ${num(items.length)} items`;
     const flat = !!query || picked.size > 0;
@@ -458,7 +432,7 @@ function renderTrace() {
   }
   const fact = (k, v) => v ? h('span', {}, `${k}: ${v}`) : null;
   head.append(h('div', {className: 'facts'}, fact('Model', s.models.join(', ')), fact('Started', time(s.start)), fact('Ended', time(s.end)),
-    fact('Active', s.active && span(s.active)), fact('Uncached input', `${num(s.input)} tokens` + (adapter().cacheWrites ? ` (${num(s.write)} written to cache)` : '')),
+    fact('Active', s.active && span(s.active)), fact('Uncached input', `${num(s.input)} tokens` + (trace.labels.cacheWrites ? ` (${num(s.write)} written to cache)` : '')),
     fact('Cache read', num(s.read) + ' tokens'),
     fact('Output', num(s.output) + ' tokens')));
   const others = trace.files.filter(f => f.path !== state.path);
@@ -474,7 +448,7 @@ function renderTrace() {
     timer = setTimeout(() => { query = search.value.trim().toLowerCase(); renderBody(); }, 200);
   };
   const controls = h('div', {className: 'controls'}, tab('conversation', 'Conversation'), tab('summary', 'Summary'), tab('records', 'All records'));
-  if (state.view !== 'summary') controls.append(search, picker(state.view === 'records' ? trace.records.map(r => kind(r.obj)) : trace.conversation.items.map(itemType),
+  if (state.view !== 'summary') controls.append(search, picker(state.view === 'records' ? trace.records.map(r => r.kind) : trace.items.map(itemType),
     types[state.view], 'types', renderBody));
   if (state.view === 'conversation') {
     const name = () => expandAll ? 'Collapse all' : 'Expand all';
@@ -546,9 +520,11 @@ async function route(force) {
   }
   if (next.path !== state.path || next.line) { query = ''; types = noTypes(); }
   if (force || !trace || next.path !== state.path) {
-    let text;
+    let loaded;
     try {
-      text = await (await get('api/file?path=' + encodeURIComponent(next.path))).text();
+      const path = encodeURIComponent(next.path);
+      loaded = next.path.endsWith('.jsonl') ? await (await get('api/trace?path=' + path)).json()
+        : {text: await (await get('api/file?path=' + path)).text()};
     } catch (e) {
       if (id !== loading) return;
       state = next;
@@ -559,14 +535,24 @@ async function route(force) {
     }
     if (id !== loading) return;
     const session = sessions.find(s => s.path === next.path || s.files.some(f => f.path === next.path));
-    trace = {session, files: session?.files || [], adapter: ADAPTERS[next.path.split('/')[0]] ?? claude};
-    if (next.path.endsWith('.jsonl')) {
-      trace.records = parse(text);
-      trace.conversation = trace.adapter.read(trace.records);
-      for (const i of trace.conversation.items) i.search = strings([i.value, i.result]).join('\n').toLowerCase();
-      trace.groups = groupSteps(trace.conversation.items);
-      trace.summary = summarize(trace.records, trace.conversation);
-    } else trace.text = text;
+    trace = {...loaded, path: next.path, session, files: session?.files || []};
+    if (trace.items) {
+      for (const i of trace.items) i.search = searchText(i);
+      trace.groups = groupSteps(trace.items);
+      trace.summary = summarize(trace);
+    }
+  }
+  if (next.view === 'records' && trace.records) {
+    try {
+      await loadRaw(trace);
+    } catch (e) {
+      if (id !== loading) return;
+      state = next;
+      renderSessions();
+      $('main').replaceChildren(h('p', {className: 'empty'}, `Could not load the raw records of ${next.path}: ${e.message}`));
+      return;
+    }
+    if (id !== loading) return;
   }
   state = next;
   renderSessions();

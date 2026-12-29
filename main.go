@@ -73,6 +73,7 @@ func newHandler(s *store, host string) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(sessions)
 	})
+	mux.HandleFunc("GET /api/trace", s.serveTrace)
 	mux.HandleFunc("GET /api/file", s.serveFile)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
